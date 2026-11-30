@@ -33,6 +33,11 @@ class Settings(BaseSettings):
     PROFILES_DIR: str = "app/profiles"
     TEMP_CHAPTERS_DIR: str = "temp_chapters"
 
+    # Native Koharu adapter (no automatic legacy fallback)
+    KOHARU_BINARY: str = "bin/koharu-clean-bot"
+    KOHARU_TIMEOUT_SECONDS: int = 3600
+    KOHARU_CONFIG_PATH: str = ""
+
     # Cleanup
     CLEANUP_INTERVAL_SECONDS: int = 60
     EXPIRATION_TIME_MINUTES: int = 20

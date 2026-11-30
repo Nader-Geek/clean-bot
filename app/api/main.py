@@ -8,6 +8,7 @@ from app.services.database import db
 from app.api.models import ProcessingRequest, ProcessingResponse, HealthResponse, RequestStatus
 from app.workers.task_worker import worker
 from app.services.google_drive import gdrive
+from app.services.koharu_pipeline import KoharuPipeline
 from loguru import logger
 
 
@@ -44,6 +45,7 @@ async def health_check():
 async def readiness_check():
     """Readiness check: verify all external services are initialized"""
     services = {
+        "koharu_binary": KoharuPipeline(settings.KOHARU_BINARY).available(),
         "database": db.client is not None,
         "google_drive": gdrive.service is not None,
     }
@@ -83,6 +85,9 @@ async def process_image(
 
     Receives a Google Drive folder URL from Discord Bot and queues it for processing
     """
+    if not KoharuPipeline(settings.KOHARU_BINARY).available():
+        raise HTTPException(status_code=503, detail="Koharu adapter is not installed or executable")
+
     try:
         logger.info(f"New request from user {request.user_id}")
 

@@ -1,3 +1,11 @@
+> **Engine migration in progress:** the worker now targets native Koharu instead of
+> PanelCleaner. Build the adapter before running the bot. See [Koharu setup and
+> validation status](docs/koharu.md). Native compilation/inference is not yet
+> validated; older model/setup instructions below describe the legacy engine.
+>
+> **تغيير المحرك:** مسار المعالجة أصبح يستهدف Koharu. يلزم بناء المهايئ واختبار
+> الصور قبل النشر؛ تعليمات المحرك القديمة أدناه ليست إعداد Koharu الجديد.
+
 <div align="center">
 
 <img src="logo.jpeg" alt="CLEAN BOT logo" width="200" />

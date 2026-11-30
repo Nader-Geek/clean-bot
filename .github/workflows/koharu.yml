@@ -1,0 +1,60 @@
+name: Koharu integration
+
+on:
+  push:
+    branches: [main, 'arena/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: koharu-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python adapter tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install 'Pillow>=11,<13'
+      - run: python -m unittest discover -s tests -v
+      - run: python -m compileall -q app
+      - run: bash -n scripts/build_koharu.sh
+      - run: git diff --check
+
+  native:
+    name: Native Koharu build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build pkg-config clang libclang-dev libssl-dev libgtk-4-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build pinned upstream adapter
+        run: ./scripts/build_koharu.sh
+      - name: Reject invalid job without loading models
+        run: |
+          printf '{"pages":[],"project":"/tmp/test.khr","output":"/tmp/output","stages":[]}' > /tmp/invalid-job.json
+          if bin/koharu-clean-bot /tmp/invalid-job.json > /tmp/invalid-job.log 2>&1; then
+            echo 'Invalid job unexpectedly succeeded'
+            exit 1
+          fi
+          grep -q 'empty job' /tmp/invalid-job.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: koharu-linux-x64
+          path: bin/koharu-clean-bot
+          retention-days: 7

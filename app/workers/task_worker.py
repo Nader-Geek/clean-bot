@@ -7,14 +7,13 @@ import re
 import shutil
 import asyncio
 import glob
-import time
 from pathlib import Path
 from uuid import uuid4
 from app.server_config import settings
 from app.services.database import db
 from app.services.google_drive import gdrive
 from app.services.rclone_manager import get_rclone, FastDriveManager
-from app.services.clean_pipeline import CleanPipeline
+from app.services.koharu_pipeline import KoharuPipeline
 from loguru import logger
 
 
@@ -113,87 +112,6 @@ class ImageProcessor:
         return
 
 
-def preload_text_detector():
-    """Pre-download the text detector model at server startup."""
-    try:
-        import os
-        os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-        from app.services import model_downloader as md
-
-        detector_choice = "bubble"
-        try:
-            from app.config import Profile
-            profiles_dir = getattr(settings, "PROFILES_DIR", "app/profiles")
-            conf_files = glob.glob(os.path.join(profiles_dir, "*.conf"))
-            if conf_files:
-                profile = Profile.load(Path(conf_files[0]))
-                detector_choice = getattr(profile.text_detector, "text_detector_model", "bubble")
-        except Exception as profile_err:
-            logger.debug(f"Could not read profile for detector selection: {profile_err}")
-
-        # Normalize like preprocessor / config
-        _alias = {"bubble":"bubble","hi-sam":"hi-sam","hisam":"hi-sam","hi_sam":"hi-sam","ctd":"ctd","comic_text_detector":"ctd","comictextdetector":"ctd","yolo":"yolo11s","yolo11s":"yolo11s"}
-        detector_norm = _alias.get(str(detector_choice).strip().lower(), str(detector_choice).strip().lower())
-        if detector_norm == "hi-sam":
-            model_type = "vit_b"
-            try:
-                from app.config import Profile
-                profiles_dir = getattr(settings, "PROFILES_DIR", "app/profiles")
-                conf_files = glob.glob(os.path.join(profiles_dir, "*.conf"))
-                if conf_files:
-                    profile = Profile.load(Path(conf_files[0]))
-                    model_type = getattr(profile.text_detector, "hi_sam_model_type", "vit_h")
-            except Exception:
-                pass
-            ckpt_dir = md.ensure_hi_sam_available(model_type)
-            logger.info(f"Hi-SAM text detector ready at {ckpt_dir}")
-        elif detector_norm == "ctd":
-            ctd_dir = md.ensure_ctd_available()
-            logger.info(f"CTD text detector ready at {ctd_dir}")
-        elif detector_norm == "yolo11s":
-            yolo_dir = md.ensure_yolo11s_available()
-            logger.info(f"YOLO11s text detector ready at {yolo_dir}")
-        else:
-            model_dir = md.get_text_detector_model_dir()
-            md.ensure_bubble_detector_available(model_dir)
-            logger.info(f"BubbleAware text detector ready at {model_dir} (fallback for {detector_choice})")
-    except Exception as e:
-        logger.warning(f"Could not pre-load text detector: {e}")
-
-
-def preload_inpainting_model():
-    """Pre-download + eager-load the LaMa inpainting model at server startup (prevents 4x lazy download)."""
-    try:
-        from app.config import Profile
-        from app.services import model_downloader as md
-        from app.services.clean_pipeline import _ModelCache
-        import app.config as cfg
-
-        profiles_dir = getattr(settings, "PROFILES_DIR", "app/profiles")
-        conf_files = glob.glob(os.path.join(profiles_dir, "*.conf"))
-        if conf_files:
-            profile = Profile.load(Path(conf_files[0]))
-            # Build a Config wrapper so get_inpainting_model_path works
-            tmp_cfg = cfg.load_config()
-            tmp_cfg.current_profile = profile
-            md.ensure_inpainting_available(tmp_cfg.current_profile)
-            # Eager load weights into memory (single download, no race)
-            _ModelCache.get_inpainter(tmp_cfg)
-            logger.info("✅ LaMa inpainting model file ready on disk (eager loaded, no lazy 4x download)")
-        else:
-            tmp_cfg = cfg.load_config()
-            md.ensure_inpainting_available(tmp_cfg.current_profile)
-            _ModelCache.get_inpainter(tmp_cfg)
-            logger.info("✅ LaMa inpainting model file ready on disk")
-    except Exception as e:
-        logger.warning(f"⚠️ Could not pre-download inpainting model: {e}")
-
-
-def preload_opencv_detector():
-    """Legacy alias — pre-downloads the text detector at server startup."""
-    preload_text_detector()
-
-
 class TaskWorker:
     """Main worker for processing image cleaning requests"""
     
@@ -213,106 +131,13 @@ class TaskWorker:
                 await asyncio.sleep(delay)
     
     async def _clean_images(self, image_paths: list, image_dir: str) -> list:
-        """Pre-compress → Split → Detect/Clean parts → Merge (Upscale-bot style).
-
-        Organised layout inside ``temp_chapters/<uuid>/``:
-          - flat input (pre-compressed .jpg)
-          - parts/  (+ parts/_work intermediates)
-          - output/ (final merged images → 001.jpg, 002.jpg …)
-        Single ``rmtree`` on ``image_dir`` cleans everything.
-        """
-        temp_chapter_path = Path(image_dir).resolve()
-        parts_dir = temp_chapter_path / "parts"
-        output_dir = temp_chapter_path / "output"
-        parts_dir.mkdir(parents=True, exist_ok=True)
-        output_dir.mkdir(parents=True, exist_ok=True)
-
-        pipeline = CleanPipeline()
-        logger.info(f"🚀 Batch processing {len(image_paths)} images (pre-compress→split→clean→merge) ...")
-        logger.info(f"📁 Layout: input={temp_chapter_path} | parts={parts_dir} | output={output_dir}")
-
-        # ── Split stage ──────────────────────────────────────────────────
-        # pre_compress is expected to have run in process_request already.
-        # If parts_dir is empty, we (re)run split. Otherwise reuse existing parts
-        # (idempotent retry support).
-        existing_parts = [p for p in parts_dir.iterdir() if p.is_file()] if parts_dir.exists() else []
-        if existing_parts:
-            logger.info(f"♻️ Reusing existing {len(existing_parts)} part(s) in {parts_dir}")
-            all_parts = _natural_sort([p for p in existing_parts if p.suffix.lower() in (".jpg",".jpeg",".png",".bmp",".webp",".tiff",".tif")])
-        else:
-            logger.info("✂️ Splitting pre-compressed images into parts ...")
-            all_parts = await asyncio.to_thread(pipeline.split_all_images, Path(image_dir), parts_dir)
-            if not all_parts:
-                raise ValueError("No images found to process after split")
-
-        all_parts_str = [str(p) for p in all_parts]
-        original_images = [Path(p) for p in image_paths]
-
-        # ── Detection + Cleaning on parts ────────────────────────────────
-        logger.info(f"🔍 Step 1/2: Running text detection on {len(all_parts)} part(s) ...")
-        await asyncio.to_thread(pipeline.run_detection, all_parts_str, str(parts_dir))
-
-        logger.info("🧹 Step 2/2: Running pre-processing + masking + denoising + inpainting on parts ...")
-        await asyncio.to_thread(pipeline.run_cleaning, all_parts_str, str(parts_dir))
-
-        # ── Collect cleaned parts from parts_dir (exclude _work) ─────────
-        # Preferred output type determines which files are the real cleaned outputs.
-        # e.g. if preferred_file_type=.png and parts are .jpg, cleaned are .png
-        preferred = pipeline._pcleaner_config.current_profile.general.preferred_file_type
-        if preferred is None:
-            # Original type preserved → cleaned suffix == part suffix
-            preferred_lower = None
-        else:
-            if not preferred.startswith("."):
-                preferred = f".{preferred}"
-            preferred_lower = preferred.lower()
-
-        candidates: list[Path] = []
-        for p in parts_dir.iterdir():
-            if p.is_dir():
-                continue
-            if p.suffix.lower() not in (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff", ".tif"):
-                continue
-            candidates.append(p)
-
-        if preferred_lower:
-            cleaned_parts = [p for p in candidates if p.suffix.lower() == preferred_lower]
-            # Fallback: if nothing matches preferred (e.g. JPEG limit forced PNG), collect any image not equal to original part names
-            # Also handle case where cleaning overwrote same-suffix files → those are both original and cleaned, so candidates is correct
-            if not cleaned_parts:
-                logger.warning(f"⚠️ No cleaned parts with preferred ext {preferred_lower}, falling back to all images in parts/")
-                cleaned_parts = candidates
-        else:
-            cleaned_parts = candidates
-
-        # Natural sort for deterministic merge grouping
-        cleaned_parts = _natural_sort(cleaned_parts)
-        logger.info(f"📦 Collected {len(cleaned_parts)} cleaned part(s) from {parts_dir}")
-
-        if not cleaned_parts:
-            raise RuntimeError("No cleaned outputs found in parts_dir after cleaning")
-
-        # ── Merge parts back → output_dir (001.jpg, 002.jpg …) ─────────
-        logger.info(f"🧩 Merging {len(cleaned_parts)} part(s) → {output_dir} ...")
-        merged_paths: list[Path] = await asyncio.to_thread(
-            pipeline.merge_parts_from_disk, cleaned_parts, original_images, output_dir
+        """Process original pages with Koharu; keep its project until request cleanup."""
+        pipeline = KoharuPipeline(
+            settings.KOHARU_BINARY, settings.KOHARU_TIMEOUT_SECONDS,
+            settings.KOHARU_CONFIG_PATH,
         )
+        return await asyncio.to_thread(pipeline.process, image_paths, image_dir)
 
-        if not merged_paths:
-            raise RuntimeError("Merge produced no output images")
-
-        # ── Re-discover final outputs from output_dir (sequential 001,002… ) ──
-        output_paths: list[str] = []
-        for p in _natural_sort([x for x in output_dir.iterdir() if x.is_file() and x.suffix.lower() in (".jpg",".jpeg",".png",".bmp",".webp",".tiff",".tif")]):
-            output_paths.append(str(p.resolve()))
-
-        if not output_paths:
-            # Fallback: use merged_paths directly
-            output_paths = [str(p.resolve()) for p in merged_paths]
-
-        logger.info(f"✅ All {len(output_paths)} images cleaned successfully (merged from {len(cleaned_parts)} parts)")
-        return output_paths
-            
     async def process_request(self, request_id: int, user_id: str, folder_url: str):
         """Main processing function for a request"""
         try:
@@ -362,25 +187,9 @@ class TaskWorker:
             if user_credits < credits_needed:
                 raise ValueError(f"Insufficient credits. Need {credits_needed}, but user has {user_credits}")
 
-            # ── Pre-compress stage (Upscale-bot style): temp_chapters/<uuid>/ flat → JPEG q85 max 3000  ──
-            # Layout mirrors Upscale bot queue_worker.py:99-234 — single rmtree cleans temp_chapters/<uuid>/ (input flat, parts/, _work, output/)
-            logger.info("🗜️ Pre-compress stage: JPEG q=85, max 3000px ...")
-            _pre_pipeline = CleanPipeline()
-            await asyncio.to_thread(_pre_pipeline.pre_compress_images, Path(temp_chapter_dir), 85, 3000)
-            # Re-collect image_paths after compression (extension may have become .jpg, like Upscale bot)
-            image_paths = [
-                os.path.join(temp_chapter_dir, f)
-                for f in os.listdir(temp_chapter_dir)
-                if f not in ("_upload", "parts", "output", "_work")
-                and not os.path.isdir(os.path.join(temp_chapter_dir, f))
-                and f.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp', '.webp', '.tiff', '.tif'))
-                and os.path.isfile(os.path.join(temp_chapter_dir, f))
-            ]
+            # Preserve original pixels for Koharu detection, OCR and restoration.
             image_paths = sorted(image_paths, key=lambda p: _natural_sort_key(Path(p)))
-            logger.info(f"📋 After pre-compress: {len(image_paths)} image(s)")
-            if not image_paths:
-                raise ValueError("No images found after pre-compress")
-            
+
             output_paths = await self._clean_images(image_paths, temp_chapter_dir)
             
             if not output_paths:
@@ -529,8 +338,3 @@ class TaskWorker:
 
 # Global worker instance
 worker = TaskWorker()
-
-# Pre-load models at import time
-preload_text_detector()
-preload_opencv_detector()
-preload_inpainting_model()

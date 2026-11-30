@@ -19,3 +19,7 @@ venv/
 .venv/
 *.pid
 *.tar.gz
+
+# Native engine checkout and compiled adapter
+.external/
+bin/koharu-clean-bot
